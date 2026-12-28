@@ -33,9 +33,12 @@ ways.
 - The *direct* variant computes eight rows per block, reads global memory for each term, and leaves the repeated reads to the L1
   cache.
 - The *shared* variant forms groups of rows whose distinct source windows fit into shared memory together. The block first copies
-  each window there, and then computes all rows of the group from the copy. For binary masks it stores running totals, so that a
-  run of ones of any length costs one subtraction. A very strong sample would leave a rounding error in all totals after it, so
-  each block compares its samples with the noise around them, and falls back to plain sums where the error would matter.
+  each window there, and then computes all rows of the group from the copy.
+
+For binary masks, the shared variant stores running totals, so that a run of ones of any length costs one subtraction. Each warp
+computes the totals of one window, 32 samples at a time; blocks whose number of threads is not a multiple of 32 therefore use plain
+sums instead. A very strong sample would leave a rounding error in all totals after it, so each block compares its samples with the
+noise around them, and falls back to plain sums where the error would matter.
 
 The planner times both for each step. On the GPU used for the benchmarks the shared variant usually wins for steps that read the
 input, and the direct variant for later ones.
@@ -84,7 +87,8 @@ The shift axis is divided into tiles, and all steps are run for one tile before 
 intermediate rows, and it is also faster: for the example of the paper, tiles of 8192 samples took 14.5 ms against 25.4 ms
 without tiles (NVIDIA RTX A4500). The pools are then much smaller. Shorter address ranges probably help the caches and address
 translation of the GPU, but this has not been confirmed with hardware counters. Very short tiles lose the advantage, because rows
-carry margins and each launch has a fixed cost. The planner times several widths.
+carry margins and each launch has a fixed cost. The planner therefore times several widths. Each divides the data into equal tiles
+that overlap little, because samples in an overlap are computed twice.
 
 ## Accuracy
 

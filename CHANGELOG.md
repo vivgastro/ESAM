@@ -21,6 +21,12 @@ Notable changes to `jetsum` are recorded here, newest first. Versions follow [se
 ### Changed
 
 - The repository is now [telegraphic/jetsum](https://github.com/telegraphic/jetsum), and the project links point there.
+- The planner now divides the data into tiles of equal width, which overlap little. Tile widths used to be powers of two, so data slightly longer than a
+  power of two were partly computed twice; for example, 2^18 + 384 channels took three tiles of 2^17.
+- The threads of a block now share the work of computing running totals and checking for strong samples, which one thread per window did before. As a
+  result, a search of 149 smeared drift trials over 2^20 channels takes 13.0 ms instead of 16.3 ms (NVIDIA RTX A4500). Over 2^18 + 384 channels, where the
+  new tiles help as well, it takes 3.5 ms instead of 6.3 ms. Blocks whose number of threads is not a multiple of 32 do not use running totals, and sum the
+  samples one by one.
 - The original ESAM code by its authors (`esam/`, `FDMT_tests/` and two files of `tests/`) moved to `archived/`.
 
 ### Fixed
