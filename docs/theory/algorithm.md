@@ -87,6 +87,31 @@ programming. The [benchmarks](../usage/benchmarks.ipynb) compare planned steps w
 
 FFTW plans in a similar way: it composes a transform from steps, times the candidates and remembers the result as wisdom.
 
+## Tracks from shared pieces
+
+The tree can only share partial sums that masks have in common. Straight tracks of 16 integrations have few, because
+each track moves from one channel to the next at its own times. With `tracks='shared'`, which is the default for
+`plan='hybrid'`, a narrowband search instead builds its fast tracks from a small set of pieces.
+
+A piece is a mask of four integrations. The drift rates are divided into blocks, and the pieces of a block have one of four slopes,
+spread evenly over it. Each trial uses the slope nearest to its own, and shifts its pieces by whole channels to follow
+its track. A block of 16 integrations then needs only 16 different sums of four integrations, however many trials it has. The width of a block,
+$\Delta$ channels per integration, is a power of two between a quarter and a half of the drift rate. A piece departs from its track by up to
+$\Delta/4$ channels, which is small beside the smearing. This no longer holds for slow tones, so trials below
+2 channels per integration keep the masks that were fitted to them, as do curved tracks.
+
+The spacing of the `'hybrid'` trials follows the blocks: every whole-channel shift up to 4 channels per integration, then
+$\Delta$ channels. The table compares the plans for 16 integrations of 18.25 s, channels of 2.79 Hz and drift rates within ±4 Hz/s. The S/N is
+that of simulated tones without noise at random drift rates and starting positions, relative to `'optimal'`. The times are for
+2^18 + 384 channels on an NVIDIA RTX A4500, with one boxcar width.
+
+| `plan` | `tracks` | Trials | Sums of four integrations | Mean S/N | Lowest S/N | Time |
+|---|---|---|---|---|---|---|
+| `'optimal'` | `'separate'` | 783 | 1970 | 1 | 1 | 10.3 ms |
+| `'stepped'` | `'separate'` | 149 | 524 | 0.970 | 0.83 | 3.6 ms |
+| `'hybrid'` | `'separate'` | 279 | 910 | 0.992 | 0.92 | 5.5 ms |
+| `'hybrid'` | `'shared'` | 279 | 340 | 0.980 | 0.91 | 2.5 ms |
+
 ## Thinning of a bank
 
 The paper's ESAM($t$, $s$) chooses the masks as well as the sums. It lays out candidates on a fine grid with step $s$ and goes through

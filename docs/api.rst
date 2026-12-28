@@ -114,6 +114,8 @@ Signal model and thinning
 
 .. autofunction:: jetsum.narrowband.exact_masks
 
+.. autofunction:: jetsum.narrowband.shared_masks
+
 Test vectors and benchmarks
 ---------------------------
 

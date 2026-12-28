@@ -16,6 +16,10 @@ Notable changes to `jetsum` are recorded here, newest first. Versions follow [se
   while a boxcar starts at it.
 - `LorentzianPlan.execute` accepts `valid` and `min_valid`, like `EsamPlan.execute`, so that blanked samples and the edges of the data do not lower the
   S/N. Chunks with missing samples take about twice as long. Samples that are not finite are left out, instead of spreading over a whole chunk.
+- `NarrowbandConfig(plan='hybrid')`, drift trials whose spacing doubles whenever the drift rate does, and `NarrowbandConfig(tracks='shared')`, its
+  default, which builds fast straight tracks from pieces that neighbouring trials share. Compared with `plan='stepped'`, a search of 2^18 + 384 channels
+  over ±4 Hz/s takes 2.5 ms instead of 3.6 ms with one boxcar width and about as long with 6 (NVIDIA RTX A4500), and the lowest S/N of simulated tones
+  rises from 0.83 to 0.91 of that of `plan='optimal'`. `tracks='shared'` can also be used with explicit `shifts`.
 - GitHub Actions workflow (`publish.yml`) that uploads a version to PyPI when its GitHub release is published.
 
 ### Changed

@@ -1,9 +1,11 @@
 """Narrowband and FRB planners, and end-to-end recovery of injected signals."""
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
-from jetsum import (DMPlan, FRBConfig, NarrowbandConfig, NarrowbandSearch, Sweeps, dispersion_delay, find_hits,
-                    frb_preset, greedy_prune, narrowband_preset, plan_masks, snr_recovery)
+from jetsum import (DMPlan, EsamTree, FRBConfig, NarrowbandConfig, NarrowbandSearch, Sweeps, dispersion_delay,
+                    find_hits, frb_preset, greedy_prune, narrowband_preset, plan_masks, snr_recovery)
 from jetsum.frb import K_DM, normalize_channels, pulse_sweeps
 from jetsum.gpu import cp
 from jetsum.narrowband import tone_sweeps, with_settings
@@ -334,6 +336,101 @@ def test_stepped_plan():
     s = NarrowbandSearch(NarrowbandConfig(max_drift=1.0, plan='stepped', **VOYAGER))
     shift = np.sort(s.trials['shift'])
     assert set(np.diff(shift[shift >= 0])[:15]) == {1} and set(np.diff(shift[(shift >= 16) & (shift <= 46)])) == {2}
+
+
+def test_hybrid_plan():
+    """Whole-channel trials up to 4 channels per integration, then a spacing that doubles with the drift rate."""
+    kw = dict(plan='hybrid', **VOYAGER)
+    step = 2.7939677 / (15 * 18.253611)
+    shift = np.sort(NarrowbandSearch(NarrowbandConfig(max_drift=391.5 * step, **kw)).trials['shift'])
+    np.testing.assert_array_equal(shift, -shift[::-1])
+    for lo, hi, spacing in ((0, 60, 1), (60, 120, 2), (120, 240, 4), (240, 384, 8), (384, 391, 7)):       # 391: the end point
+        assert set(np.diff(shift[(shift >= lo) & (shift <= hi)])) == {spacing}
+    assert shift[-1] == 391
+    some = NarrowbandSearch(NarrowbandConfig(min_drift=99.5 * step, max_drift=130.5 * step, **kw)).trials
+    np.testing.assert_array_equal(np.sort(np.abs(some['shift'])), [*range(100, 121, 2), 124, 128, 130])
+    assert np.all(np.diff(some['drift_rate']) > 0)
+
+
+@pytest.mark.parametrize('n_time', [2, 5, 13, 16, 60])
+def test_shared_tracks(n_time):
+    """Shared masks follow the tone, mirror each other, and leave slow tracks to the exact masks."""
+    cfg = NarrowbandConfig(n_time=n_time, tsamp=1.0, foff=1.0, max_drift=25.0, plan='hybrid')
+    s, separate = NarrowbandSearch(cfg), NarrowbandSearch(replace(cfg, tracks='separate'))
+    shift = s.trials['shift']
+    np.testing.assert_array_equal(shift, separate.trials['shift'])
+    (start, width), (start_sep, width_sep) = s.bank.to_tracks(), separate.bank.to_tracks()
+    slow = np.abs(shift) <= 2 * (n_time - 1)
+    np.testing.assert_array_equal(start[slow], start_sep[slow])
+    np.testing.assert_array_equal(width[slow], width_sep[slow])
+    np.testing.assert_array_equal(start[::-1], -(start + width - 1))
+    rate = np.abs(shift) / (n_time - 1)
+    # Off by a quarter of the block, half a channel for each of three roundings, and half for an even width
+    error = np.abs(start + (width - 1) / 2 - shift[:, None] * np.arange(n_time) / (n_time - 1)).max(axis=1)
+    assert np.all(error[~slow] <= rate[~slow] / 8 + 1.5)
+    assert np.all(np.abs(width - rate[:, None])[~slow] <= rate[~slow, None] / 12 + 0.5 + 1e-9)
+    np.testing.assert_array_equal(s.track_bank.starts, separate.track_bank.starts)
+
+
+def test_shared_tracks_need_fewer_sums():
+    kw = dict(max_drift=4.0, plan='hybrid', **VOYAGER)
+    shared, separate = (EsamTree(NarrowbandSearch(NarrowbandConfig(tracks=t, **kw)).bank) for t in ('shared', 'separate'))
+    assert shared.n_rows(2) < 0.4 * separate.n_rows(2)              # sums of four integrations
+
+
+def _best_recovery(tones, search):
+    """Highest S/N over all trials and output channels of each tone, without noise."""
+    start, width = search.bank.to_tracks()
+    norm, best = np.sqrt(width.sum(axis=1)), np.zeros(len(tones))
+    for i, (lo, hi) in enumerate(zip(tones.lo, tones.hi)):
+        for c in range(-6, 7):
+            inside = np.clip(np.minimum(hi, start + c + width) - np.maximum(lo, start + c), 0, None)
+            best[i] = max(best[i], ((inside / (hi - lo)).sum(axis=1) / norm).max())
+    return best
+
+
+def test_shared_tracks_recovery():
+    """Hybrid trials keep more of the S/N than stepped ones, for tones at any drift rate and starting position."""
+    rng = np.random.default_rng(8)
+    cfg = NarrowbandConfig(max_drift=4.0, plan='hybrid', **VOYAGER)
+    s = tone_sweeps(cfg, rng.uniform(-390, 390, 400))
+    offset = rng.uniform(-0.5, 0.5, 400)[:, None]
+    tones = Sweeps(s.lo + offset, s.hi + offset)
+    best = {}
+    for plan in ('optimal', 'stepped', 'hybrid'):
+        search = NarrowbandSearch(replace(cfg, plan=plan))
+        best[plan] = _best_recovery(tones, search)
+    stepped, hybrid = best['stepped'] / best['optimal'], best['hybrid'] / best['optimal']
+    assert hybrid.min() > 0.88 and hybrid.mean() > 0.97, (hybrid.min(), hybrid.mean())
+    assert hybrid.min() > stepped.min() and hybrid.mean() > stepped.mean()
+
+
+def test_shared_tracks_with_other_settings():
+    """Explicit trials keep their order. Curved tracks keep their own masks, and pulses their gaps."""
+    shifts = np.array([200.0, -3.0, -200.0, 77.5])
+    s = NarrowbandSearch(NarrowbandConfig(shifts=shifts, tracks='shared', **VOYAGER))
+    np.testing.assert_array_equal(s.trials['shift'], shifts)
+    np.testing.assert_array_equal(s.bank.to_tracks()[0], np.concatenate(
+        [NarrowbandSearch(NarrowbandConfig(shifts=[k], tracks='shared', **VOYAGER)).bank.to_tracks()[0] for k in shifts]))
+    kw = dict(shifts=shifts, max_accel=1e-3, step=2.0, pulse_period=73.0, **VOYAGER)
+    shared, separate = (NarrowbandSearch(NarrowbandConfig(tracks=t, **kw)) for t in ('shared', 'separate'))
+    (start, width), (start_sep, width_sep) = shared.bank.to_tracks(), separate.bank.to_tracks()
+    curved = shared.trials['sag'] != 0
+    np.testing.assert_array_equal(start[curved], start_sep[curved])
+    np.testing.assert_array_equal(width == 0, width_sep == 0)
+    assert (start[~curved] != start_sep[~curved]).any() and (width == 0).any()
+
+
+def test_tracks_setting():
+    hybrid = NarrowbandConfig(plan='hybrid', **VOYAGER)
+    assert hybrid.shares_tracks and 'shared pieces' in NarrowbandSearch(hybrid).summary()
+    # The default follows the other settings, also in a changed copy
+    for changes in (dict(plan='optimal'), dict(smearing='boxcar'), dict(smearing=False), dict(tracks='separate')):
+        assert not replace(hybrid, **changes).shares_tracks
+    with pytest.raises(ValueError, match='smearing=True'):
+        NarrowbandConfig(tracks='shared', smearing=False, **VOYAGER)
+    with pytest.raises(ValueError, match="'separate', 'shared' or None"):
+        NarrowbandConfig(tracks='exact', **VOYAGER)
 
 
 @pytest.mark.parametrize('kwargs, floor', [

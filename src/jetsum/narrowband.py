@@ -40,10 +40,12 @@ class NarrowbandConfig(ConfigMixin):
             one channel per integration, centred, to the number of channels that the tone drifts in
             one integration, rounded down but at least one. On a straight track, every integration
             has the same width. False sums one channel per integration.
-        plan (str): Drift trials: 'optimal' (every whole-channel shift, times ``step``) or
-            'stepped' (whole-channel shifts whose spacing doubles every ``n_time`` trials, counted
-            from zero drift). At high drift rates smearing widens the masks, and larger steps then
-            lose little S/N.
+        plan (str): Drift trials: 'optimal' (every whole-channel shift, times ``step``), 'stepped'
+            (whole-channel shifts whose spacing doubles every ``n_time`` trials, counted from zero
+            drift) or 'hybrid' (every whole-channel shift up to 4 channels per integration, then a
+            spacing that doubles whenever the drift rate does). At high drift rates smearing widens
+            the masks, and larger steps then lose little S/N. 'hybrid' has more trials than
+            'stepped' and suits ``tracks='shared'``, which makes it about as fast.
         step (float): Spacing of candidate trials, in channels.
         threshold (float): Thin the candidates, keeping at least this fraction of the S/N of
             each candidate's own mask (see ``jetsum.signals.greedy_prune``). None keeps all.
@@ -68,6 +70,11 @@ class NarrowbandConfig(ConfigMixin):
             numbers, and need not be whole. Its drift rate is ``shift * foff / span``. The trials
             keep this order in ``NarrowbandSearch.trials`` and in the results. ``step`` then
             spaces only the sags of accelerating tracks. Stored as a tuple.
+        tracks (str): 'separate' fits the mask of every trial on its own. 'shared' builds straight
+            tracks that drift by more than 2 channels per integration from pieces that
+            neighbouring trials have in common, so that a search needs fewer sums (see
+            ``shared_masks``). It needs ``smearing=True``. None means 'shared' if ``plan`` is 'hybrid'
+            and ``smearing`` is True, otherwise 'separate'.
     """
     n_time: int
     tsamp: float
@@ -87,6 +94,7 @@ class NarrowbandConfig(ConfigMixin):
     pulse_phases: int | None = None
     lines: tuple[float, ...] = (0.0,)
     shifts: tuple[float, ...] | None = None
+    tracks: str | None = None
 
     def __post_init__(self) -> None:
         # Tuples of plain floats can be compared, hashed and written to YAML. Adding 0.0 turns -0.0 into 0.0
@@ -107,12 +115,16 @@ class NarrowbandConfig(ConfigMixin):
                 raise ValueError("max_drift must be non-negative when min_drift is not given")
         elif self.min_drift > self.max_drift:
             raise ValueError("min_drift is larger than max_drift")
-        if self.plan not in ('optimal', 'stepped'):
-            raise ValueError("plan must be 'optimal' or 'stepped'")
+        if self.plan not in ('optimal', 'stepped', 'hybrid'):
+            raise ValueError("plan must be 'optimal', 'stepped' or 'hybrid'")
         if self.smearing == 'exact':
             self.smearing = True
         if self.smearing not in (True, False, 'boxcar'):
             raise ValueError("smearing must be True (or 'exact'), 'boxcar' or False")
+        if self.tracks not in (None, 'separate', 'shared'):
+            raise ValueError("tracks must be 'separate', 'shared' or None")
+        if self.tracks == 'shared' and self.smearing is not True:
+            raise ValueError("tracks='shared' needs smearing=True: its pieces are as wide as the smearing")
         if self.rank not in ('snr', 'mean'):
             raise ValueError("rank must be 'snr' or 'mean'")
         if self.kurtosis not in (None, 'track', 'mask'):
@@ -128,6 +140,11 @@ class NarrowbandConfig(ConfigMixin):
                 raise ValueError("pulse_duty must be in (0, 1]")
         if self.pulse_phases is not None and self.pulse_phases < 1:
             raise ValueError("pulse_phases must be at least 1")
+
+    @property
+    def shares_tracks(self) -> bool:
+        """Whether fast tracks are built from shared pieces (see ``tracks``)."""
+        return self.tracks == 'shared' or (self.tracks is None and self.plan == 'hybrid' and self.smearing is True)
 
     @property
     def span(self) -> float:
@@ -188,6 +205,12 @@ def _shift_grid(cfg: NarrowbandConfig) -> np.ndarray:
             step *= 2
         grid = np.concatenate([-np.concatenate(pos), *pos, [first, last]])
         grid = np.unique(grid[(grid >= first) & (grid <= last)]).astype(float)
+    elif cfg.plan == 'hybrid':
+        first, last = int(np.ceil(lo - 1e-9)), int(np.floor(hi + 1e-9))
+        k = np.arange(first, last + 1)
+        # Whole multiples of the spacing at each shift, and the end points
+        spacing = _piece_step(np.abs(k) / (cfg.n_time - 1)).astype(int)
+        grid = k[(k % spacing == 0) | (k == first) | (k == last)].astype(float)
     else:
         k = np.arange(np.ceil(lo / cfg.step - 1e-9), np.floor(hi / cfg.step + 1e-9) + 1)
         grid = k * cfg.step
@@ -246,6 +269,57 @@ def exact_masks(sweeps: Sweeps) -> MaskBank:
     return MaskBank.from_tracks(first, np.where(sweeps.active, last - first + 1, 0))
 
 
+#: Integrations in a piece of a shared track (four rows are summed by two levels of the ESAM tree)
+PIECE_ROWS = 4
+
+
+def _piece_step(rate: np.ndarray) -> np.ndarray:
+    """Range of drift rates that share pieces at each drift rate, both in channels per integration.
+
+    It is a power of two, at least 1, and between a quarter and a half of the drift rate above 2.
+    It is also the spacing of the 'hybrid' trials, in channels of total shift.
+    """
+    return 2.0 ** np.maximum(np.floor(np.log2(np.maximum(rate, 1.0))) - 1, 0)
+
+
+def shared_masks(n_time: int, shift: np.ndarray) -> MaskBank:
+    """Masks of straight, smeared tracks, built from pieces that neighbouring drift rates share.
+
+    ESAM adds up each partial sum once, however many masks use it. Masks fitted one by one round to
+    channels at different times, and so have few partial sums in common. Here a track is a chain of
+    pieces of ``PIECE_ROWS`` integrations. The drift rates are divided into blocks, and all
+    pieces of a block have one of four slopes, spread evenly over the block. A trial takes the nearest
+    slope, and shifts each piece by whole channels to follow its own track. A block of ``n_time - 1``
+    'hybrid' trials then needs only four different sums for each group of ``PIECE_ROWS`` integrations.
+
+    The slope of a piece differs from that of the track by up to a sixth of the width of a block, so the
+    piece departs from the track by up to a quarter of that width. This is small beside the smearing at
+    high drift rates, but not below about 2 channels per integration, where ``exact_masks`` is better.
+
+    Args:
+        n_time (int): Integrations in a track.
+        shift (array): Total shift of each track, in channels. Opposite shifts give mirrored masks.
+
+    Returns:
+        MaskBank: One mask per shift, for tones that start at the centre of a channel on average.
+    """
+    shift = np.atleast_1d(np.asarray(shift, float))
+    rate = np.abs(shift) / (n_time - 1)
+    step = _piece_step(rate)
+    first = np.floor(rate / step) * step                                    # lowest drift rate of the block
+    slope = first + step * np.floor(3 * (rate - first) / step + 0.5) / 3    # nearest of its four slopes
+    width = np.maximum(np.floor(slope + 0.5), 1).astype(np.int64)           # channels crossed per integration
+    t = np.arange(n_time)
+    piece = np.floor(slope[:, None] * (t % PIECE_ROWS) + 0.5)
+    # Whole channels between the track and each piece, averaged over the integrations of the piece
+    edges = np.arange(0, n_time, PIECE_ROWS)
+    rows = np.diff(np.append(edges, n_time))
+    offset = np.floor(np.add.reduceat(rate[:, None] * t - piece, edges, axis=1) / rows + 0.5)
+    starts = (piece + np.repeat(offset, rows, axis=1)).astype(np.int64) - (width[:, None] - 1) // 2
+    starts = np.where(shift[:, None] < 0, -(starts + width[:, None] - 1), starts)
+    return MaskBank.from_tracks(starts, np.broadcast_to(width[:, None], starts.shape))
+
+
 class NarrowbandSearch:
     """Trials and mask bank of a narrowband search.
 
@@ -280,6 +354,12 @@ class NarrowbandSearch:
         if cfg.smearing is True:
             sweeps = tone_sweeps(cfg, shift, sag, active)
             bank = exact_masks(sweeps)
+            if cfg.shares_tracks:
+                # Pieces are too coarse for slow or curved tracks, which keep their own masks
+                fast = (sag == 0) & (np.abs(shift) > 2 * (cfg.n_time - 1))
+                (first, width), (shared_first, shared_width) = bank.to_tracks(), shared_masks(cfg.n_time, shift).to_tracks()
+                bank = MaskBank.from_tracks(np.where(fast[:, None], shared_first, first),
+                                            np.where(fast[:, None] & sweeps.active, shared_width, width))
             if cfg.threshold is not None:
                 # Phases differ by large shifts in S/N: keep them apart in the neighbour search
                 keep = greedy_prune(sweeps, bank, np.stack([shift, sag, phase * 1e6], axis=1), cfg.threshold)
@@ -411,6 +491,8 @@ class NarrowbandSearch:
         if len(cfg.lines) > 1:
             lines.append(f"  lines         {len(cfg.lines)} at {', '.join(f'{x:g}' for x in cfg.lines)} Hz")
         how = {True: 'exact, in every integration', False: 'not corrected', 'boxcar': 'boxcar of the mean drift'}
+        if cfg.shares_tracks:
+            lines.append("  tracks        built from shared pieces above 2 channels per integration")
         lines.append(f"  smearing      {how[cfg.smearing]}; best trial by "
                      f"{'S/N' if cfg.rank == 'snr' else 'S/N per root smearing channel'}")
         lines.append(f"  boxcar widths {self.widths} channels; masks span {self.bank.extent} channels")
