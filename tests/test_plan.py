@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import jetsum
-from jetsum import plan_masks
+from jetsum import MaskBank, plan_masks
 from jetsum.gpu import cp
 from jetsum.reference import brute_force
 from jetsum.testvectors import random_bank
@@ -116,6 +116,18 @@ def test_workspace_limit(rng, bank):
     cp.testing.assert_allclose(small(x), big(x), atol=1e-4)
     with pytest.raises(MemoryError, match='workspace'):
         plan_masks(bank, 50_000, steps=[-1, 1, 3, 6], max_workspace=1000)
+
+
+@pytest.mark.parametrize('n_shift', [2**17 + 384, 2**18 + 384, 3 * 2**16 + 1])
+def test_tiles_overlap_little(rng, n_shift):
+    """Data slightly longer than a power of two are not searched much more than once."""
+    tracks = MaskBank.from_tracks(np.arange(150)[:, None] * np.arange(16) // 2, 3)
+    x = cp.asarray(rng.normal(size=(16, n_shift)).astype('f4'))
+    whole = plan_masks(tracks, n_shift, output='max', steps=[-1, 2, 5], tile=n_shift)
+    plan = plan_masks(tracks, n_shift, output='max', steps=[-1, 2, 5], max_workspace=whole.workspace_bytes // 2)
+    n_tile = -(-n_shift // plan.tile)
+    assert n_tile > 1 and n_tile * plan.tile - n_shift < 512 * n_tile
+    cp.testing.assert_allclose(plan(x).snr, whole(x).snr, atol=1e-4)
 
 
 def test_destroy(bank):

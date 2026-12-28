@@ -252,7 +252,8 @@ class EsamPlan:
             budget = min(budget, 12000 // n_source)
         if budget < 1:
             return None
-        key = src, dst, tuning.block, budget
+        whole_warps = tuning.block // tuning.unroll % 32 == 0     # needed to scan the windows (see ``stage``)
+        key = src, dst, tuning.block, budget, whole_warps
         if key not in self._groups:
             ids, offs, kid = self._expand(src, dst)
             if dst != self.tree.out_level:
@@ -260,7 +261,7 @@ class EsamPlan:
             klen, prefix = None, False
             if src == RAW and not self.kernels.unit:
                 klen = np.append(self.bank.kernel_len, 1)[kid]
-                prefix = self.kernels.binary and float(klen[ids != EMPTY].mean()) > 2
+                prefix = whole_warps and self.kernels.binary and float(klen[ids != EMPTY].mean()) > 2
             elif src != RAW:
                 offs = np.where(ids != EMPTY, offs - self._level_ranges(src)[0][ids], 0)
             made = None if ids.size > 20_000_000 else make_groups(ids, offs, klen, tuning.block, tail, budget, prefix)
@@ -447,7 +448,11 @@ class EsamPlan:
                 raise ValueError("tile must be at least 1")
             widths = [min(tile, self.n_out)]
         else:
-            widths = [self.n_out] + [w for w in (2**k for k in range(30, 0, -1)) if MIN_TILE <= w < self.n_out]
+            # Tiles of equal width that cover the output with little overlap. Powers of two would compute
+            # up to twice the samples: a block just over 2**18 long would take three tiles of 2**17.
+            limits = [w for w in (2**k for k in range(30, 0, -1)) if MIN_TILE <= w < self.n_out]
+            even = [-(-self.n_out // -(-self.n_out // w)) for w in limits]
+            widths = sorted({self.n_out, *(min(-(-e // 512) * 512, w) for e, w in zip(even, limits))}, reverse=True)
         max_batch = min(self.n_batch, MAX_GRID_YZ)
         batches = sorted({max_batch, *(b for b in (1, 4, 16, 64) if b < max_batch)}, reverse=True)
         options = [(w, b) for w in widths for b in batches if fits(w, b)]

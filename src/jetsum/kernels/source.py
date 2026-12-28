@@ -154,8 +154,26 @@ __device__ __forceinline__ void load(const in_t* __restrict__ src, const Terms& 
     __syncthreads();
 }
 
+#ifdef PREFIX
+#define N_WARP (NTHREAD / 32)
+#define ALL_LANES 0xffffffffu
+__device__ __forceinline__ float warp_sum(float v, const int first = 16) {
+    #pragma unroll
+    for (int j = first; j > 0; j >>= 1) v += __shfl_xor_sync(ALL_LANES, v, j);
+    return v;
+}
+__device__ __forceinline__ int warp_sum(int v) {
+    #pragma unroll
+    for (int j = 16; j > 0; j >>= 1) v += __shfl_xor_sync(ALL_LANES, v, j);
+    return v;
+}
+#endif
+
 // Load the windows of group g and, with PREFIX, turn them into running totals. With ``rough``, that is
 // left out (and *rough set to 1) if the totals would lose precision. Null: they are known to be exact.
+//
+// Each warp scans one window, 32 samples at a time. Its lanes read neighbouring words of shared memory,
+// which avoids bank conflicts, and pass partial sums to each other in registers.
 __device__ __forceinline__ void stage(const in_t* __restrict__ src, const Terms& T, const Groups& G,
                                       const int g, const int i0, float* s, int* rough)
 {
@@ -165,48 +183,58 @@ __device__ __forceinline__ void stage(const in_t* __restrict__ src, const Terms&
         if (threadIdx.x == 0) *rough = 0;
         __syncthreads();
     }
-    // sv[k] <- sum of the samples before k. The total covers one window only, so its rounding
-    // error stays near one float32 ulp of a few hundred samples.
-    for (int v = G.win[g] + threadIdx.x; v < G.win[g + 1]; v += NTHREAD) {
+    const int lane = threadIdx.x & 31;
+    for (int v = G.win[g] + threadIdx.x / 32; v < G.win[g + 1]; v += N_WARP) {
         const int n = BLOCK + G.w_extra[v];
         float* sv = s + G.w_pos[v];
-        if (!rough) {
-            float total = 0.0f;
-            for (int k = 0; k < n; k++) { const float x = sv[k]; sv[k] = total; total += x; }
-            continue;
-        }
-        // A strong sample (RFI) leaves a rounding error in all totals after it, which is a fixed
-        // fraction of its own size. Compare the sum of |x| with the noise, judged from the steps
-        // between neighbours. Runs without any noise are blanked.
-        float size = 0.0f;
-        for (int k = 0; k < n; k++) size += fabsf(sv[k]);
-        const float small = size * (1.0f / 1.5e5f);
-        float total = 0.0f, step = 0.0f, quiet = 3.402823466e38f, last = sv[0], before = sv[0];
+        float size = 0.0f, prev = 0.0f, quiet = 3.402823466e38f, carry = 0.0f;
         int n_step = 0, n_small = 0, n_step2 = 0, n_small2 = 0;
-        for (int k = 0; k < n; k++) {
-            const float x = sv[k];
-            sv[k] = total;
-            total += x;
-            const float d = fabsf(x - last), d2 = fabsf(x - before);
-            before = last;
-            last = x;
-            step += d;
+        if (rough) {
+            for (int k = lane; k < n; k += 32) size += fabsf(sv[k]);
+            size = warp_sum(size);
+            prev = sv[0];
+        }
+        const float small = size * (1.0f / 1.5e5f);
+        for (int k0 = 0; k0 < n; k0 += 32) {
+            const int k = k0 + lane;
+            const float x = k < n ? sv[k] : 0.0f;
+            // Inclusive scan over the warp, then sv[k] <- sum of the samples before k
+            float sum = x;
+            #pragma unroll
+            for (int j = 1; j < 32; j <<= 1) {
+                const float y = __shfl_up_sync(ALL_LANES, sum, j);
+                if (lane >= j) sum += y;
+            }
+            const float below = __shfl_up_sync(ALL_LANES, sum, 1);
+            if (k < n) sv[k] = carry + (lane ? below : 0.0f);
+            carry += __shfl_sync(ALL_LANES, sum, 31);
+            if (!rough) continue;
+            // A strong sample (RFI) leaves a rounding error in all totals after it, which is a fixed
+            // fraction of its own size. Compare the sum of |x| with the noise, judged from the steps
+            // between neighbours. Runs without any noise are blanked.
+            const float x1 = __shfl_sync(ALL_LANES, x, (lane + 31) & 31), p1 = __shfl_sync(ALL_LANES, prev, 31);
+            const float x2 = __shfl_sync(ALL_LANES, x, (lane + 30) & 31), p2 = __shfl_sync(ALL_LANES, prev, (lane + 30) & 31);
+            const float d = k < n ? fabsf(x - (lane ? x1 : p1)) : 0.0f, d2 = k < n ? fabsf(x - (lane > 1 ? x2 : p2)) : 0.0f;
+            prev = x;
             n_step += d > 0.0f;
             n_small += d > 0.0f && d < small;
             n_step2 += d2 > 0.0f;
             n_small2 += d2 > 0.0f && d2 < small;
-            if ((k & 15) == 15) {
-                if (step > 0.0f) quiet = fminf(quiet, step);
-                step = 0.0f;
-            }
+            const float step = warp_sum(d, 8);                 // over runs of 16 samples
+            if (step > 0.0f && (k | 15) < n) quiet = fminf(quiet, step);
         }
-        // Two tests, which together keep the error in S/N below about 0.01. The mean step in the
-        // quietest run of 16 samples finds noise that is weaker in part of the window, but periodic
-        // interference can put a strong sample into every run. So sum by sample as well if over a quarter
-        // of the steps are small beside the total, as they are if that many miss the strong samples.
-        // Steps over two samples cover a comb on every second one. NaN and infinity count as strong too
-        if (!(size <= 1e5f / 16 * quiet) || !(size <= 3.402823466e38f) || 4 * n_small > n_step
-                || 4 * n_small2 > n_step2) *rough = 1;
+        if (rough) {
+            quiet = fminf(quiet, __shfl_xor_sync(ALL_LANES, quiet, 16));
+            n_step = warp_sum(n_step); n_small = warp_sum(n_small);
+            n_step2 = warp_sum(n_step2); n_small2 = warp_sum(n_small2);
+            // Two tests, which together keep the error in S/N below about 0.01. The mean step in the
+            // quietest run of 16 samples finds noise that is weaker in part of the window, but periodic
+            // interference can put a strong sample into every run. So sum by sample as well if over a quarter
+            // of the steps are small beside the total, as they are if that many miss the strong samples.
+            // Steps over two samples cover a comb on every second one. NaN and infinity count as strong too
+            if (!(size <= 1e5f / 16 * quiet) || !(size <= 3.402823466e38f) || 4 * n_small > n_step
+                    || 4 * n_small2 > n_step2) *rough = 1;
+        }
     }
     __syncthreads();
     if (rough && *rough) load(src, T, G, g, i0, s);

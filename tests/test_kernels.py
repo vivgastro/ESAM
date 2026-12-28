@@ -297,3 +297,20 @@ def test_float32_shared_survives_spike_in_small_blocks(rng, block):
     plan = plan_masks(bank, 4096, steps=[-1, 'out'], tuning={'variant': 'shared', 'block': block, 'unroll': 1})
     assert [t.variant for t in plan.tunings.values()] == ['shared']
     np.testing.assert_allclose(plan(cp.asarray(x)).get()[clean], expected[clean], atol=1e-4)
+
+
+@pytest.mark.parametrize('block, unroll', [(64, 2), (96, 1), (512, 2), (80, 1), (64, 4)])
+@pytest.mark.parametrize('spike', [None, 31, 32, 33, 700])
+def test_running_totals_across_warps(rng, block, unroll, spike):
+    """Totals carry over between runs of 32 samples, for windows of any length. Blocks without whole warps do not use them."""
+    starts = np.arange(5)[:, None] * np.arange(8)
+    bank = MaskBank.from_tracks(starts, np.array([3, 5, 17, 32, 45])[:, None])
+    x = rng.normal(size=(8, 1500)).astype('f4')
+    if spike is not None:
+        x[:, spike] = 1e7
+    expected = brute_force(bank, x)
+    plan = plan_masks(bank, 1500, steps=[-1, 'out'], tuning={'variant': 'shared', 'block': block, 'unroll': unroll})
+    groups = plan._prepared[0][2].groups
+    assert groups is not None and groups.prefix == (block // unroll % 32 == 0)
+    clean = np.abs(expected) < 1e4                  # outputs that do not include the spike
+    np.testing.assert_allclose(plan(cp.asarray(x)).get()[clean], expected[clean], atol=1e-4)
